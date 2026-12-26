@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Live Wallpaper</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #05070a;
+      touch-action: none;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+<body>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+  <script>
+    const CONFIG = {
+      intensity: 0.24,
+      scale: 0.03,
+      viscosity: 0.89,
+      decay: 0.98,
+      distortion: 0.04,
+      aberration: 0.006,
+      lightIntensity: 0.09,
+      specularPower: 8.1
+    };
+
+    const WALLPAPER_IMAGE = "background.jpg";
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    const quad = new THREE.PlaneGeometry(2, 2);
+
+    const simRes = 256;
+    const rtType = renderer.capabilities.isWebGL2 ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    const rtOpts = {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: rtType,
+      depthBuffer: false
+    };
+    let ping = new THREE.WebGLRenderTarget(simRes, simRes, rtOpts);
+    let pong = new THREE.WebGLRenderTarget(simRes, simRes, rtOpts);
+
+    const quadVert = `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position, 1.0);
+      }
+    `;
+
+    const impulseFrag = `
+      precision highp float;
+      varying vec2 vUv;
+      uniform sampler2D uPrev;
+      uniform vec2 uPos;
+      uniform vec2 uDir;
+      uniform float uRadius;
+      uniform float uStrength;
+      void main() {
+        vec4 state = texture2D(uPrev, vUv);
+        vec2 delta = vUv - uPos;
+        float d2 = dot(delta, delta);
+        float gauss = exp(-d2 / max(uRadius * uRadius * 1.8, 1e-5));
+        float dirBias = 1.0 + dot(normalize(delta + 1e-5), uDir) * 0.25;
+        state.r += gauss * dirBias * uStrength;
+        gl_FragColor = state;
+      }
+    `;
+
+    const waveFrag = `
+      precision highp float;
+      varying vec2 vUv;
+      uniform sampler2D uState;
+      uniform vec2 uTexel;
+      uniform float uViscosity;
+      uniform float uDecay;
+      void main() {
+        vec4 cur = texture2D(uState, vUv);
+        float n = texture2D(uState, vUv + vec2(0.0, uTexel.y)).r;
+        float s = texture2D(uState, vUv - vec2(0.0, uTexel.y)).r;
+        float e = texture2D(uState, vUv + vec2(uTexel.x, 0.0)).r;
+        float w = texture2D(uState, vUv - vec2(uTexel.x, 0.0)).r;
+
+        float laplacian = (n + s + e + w) - 4.0 * cur.r;
+        float c2 = mix(0.18, 0.46, clamp(uViscosity, 0.0, 0.99));
+        float vel = (cur.g + laplacian * c2) * uDecay;
+        float h = clamp((cur.r + vel) * mix(0.992, 0.999, clamp(uDecay, 0.0, 1.0)), -1.5, 1.5);
+
+        gl_FragColor = vec4(h, vel, 0.0, 1.0);
+      }
+    `;
+
+    const renderFrag = `
+      precision highp float;
+      varying vec2 vUv;
+      uniform sampler2D uImage;
+      uniform sampler2D uState;
+      uniform vec2 uTexel;
+      uniform vec2 uCoverScale;
+      uniform vec2 uCoverOffset;
+      uniform float uDistortion;
+      uniform float uAberration;
+      uniform float uLightIntensity;
+      uniform float uSpecularPower;
+
+      vec2 toCoverUv(vec2 uv) {
+        return clamp(uv * uCoverScale + uCoverOffset, 0.001, 0.999);
+      }
+
+      void main() {
+        float hL = texture2D(uState, vUv - vec2(uTexel.x, 0.0)).r;
+        float hR = texture2D(uState, vUv + vec2(uTexel.x, 0.0)).r;
+        float hT = texture2D(uState, vUv + vec2(0.0, uTexel.y)).r;
+        float hB = texture2D(uState, vUv - vec2(0.0, uTexel.y)).r;
+
+        vec2 grad = vec2(hL - hR, hB - hT);
+        float edge = length(grad);
+        vec2 offset = grad * uDistortion * 8.0;
+
+        float disp = uAberration * 55.0 * clamp(edge * 2.5, 0.0, 1.5);
+        vec2 dir = edge > 1e-5 ? grad / edge : vec2(0.0);
+
+        vec2 uvR = toCoverUv(vUv + offset + dir * disp);
+        vec2 uvG = toCoverUv(vUv + offset);
+        vec2 uvB = toCoverUv(vUv + offset - dir * disp);
+
+        vec3 col = vec3(
+          texture2D(uImage, uvR).r,
+          texture2D(uImage, uvG).g,
+          texture2D(uImage, uvB).b
+        );
+
+        vec3 normal = normalize(vec3(grad * 18.0, 1.0));
+        vec3 lightDir = normalize(vec3(-0.35, 0.72, 0.6));
+        float spec = pow(max(dot(normal, lightDir), 0.0), uSpecularPower);
+        col += vec3(0.92, 0.96, 1.0) * spec * uLightIntensity * 9.0;
+        col += vec3(edge * 0.045);
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `;
+
+    function computeCover(canvasW, canvasH, imgW, imgH) {
+      const cAspect = canvasW / Math.max(canvasH, 1);
+      const iAspect = imgW / Math.max(imgH, 1);
+      if (iAspect > cAspect) {
+        const scaleX = cAspect / iAspect;
+        return { scale: [scaleX, 1], offset: [(1 - scaleX) * 0.5, 0] };
+      }
+      const scaleY = iAspect / cAspect;
+      return { scale: [1, scaleY], offset: [0, (1 - scaleY) * 0.5] };
+    }
+
+    const impulseScene = new THREE.Scene();
+    const impulseUniforms = {
+      uPrev: { value: null },
+      uPos: { value: new THREE.Vector2(0.5, 0.5) },
+      uDir: { value: new THREE.Vector2(0, 0) },
+      uRadius: { value: CONFIG.scale },
+      uStrength: { value: 0 }
+    };
+    impulseScene.add(new THREE.Mesh(quad, new THREE.ShaderMaterial({
+      vertexShader: quadVert, fragmentShader: impulseFrag, uniforms: impulseUniforms
+    })));
+
+    const waveScene = new THREE.Scene();
+    const waveUniforms = {
+      uState: { value: null },
+      uTexel: { value: new THREE.Vector2(1 / simRes, 1 / simRes) },
+      uViscosity: { value: CONFIG.viscosity },
+      uDecay: { value: CONFIG.decay }
+    };
+    waveScene.add(new THREE.Mesh(quad, new THREE.ShaderMaterial({
+      vertexShader: quadVert, fragmentShader: waveFrag, uniforms: waveUniforms
+    })));
+
+    const placeholderTex = new THREE.CanvasTexture(document.createElement("canvas"));
+    const coverInit = computeCover(window.innerWidth, window.innerHeight, 16, 9);
+
+    const renderScene = new THREE.Scene();
+    const renderUniforms = {
+      uImage: { value: placeholderTex },
+      uState: { value: null },
+      uTexel: { value: new THREE.Vector2(1 / simRes, 1 / simRes) },
+      uCoverScale: { value: new THREE.Vector2(...coverInit.scale) },
+      uCoverOffset: { value: new THREE.Vector2(...coverInit.offset) },
+      uDistortion: { value: CONFIG.distortion },
+      uAberration: { value: CONFIG.aberration },
+      uLightIntensity: { value: CONFIG.lightIntensity },
+      uSpecularPower: { value: CONFIG.specularPower }
+    };
+    renderScene.add(new THREE.Mesh(quad, new THREE.ShaderMaterial({
+      vertexShader: quadVert, fragmentShader: renderFrag, uniforms: renderUniforms
+    })));
+
+    let imgSize = { w: 16, h: 9 };
+    const updateCoverUniform = () => {
+      const cov = computeCover(window.innerWidth, window.innerHeight, imgSize.w, imgSize.h);
+      renderUniforms.uCoverScale.value.set(...cov.scale);
+      renderUniforms.uCoverOffset.value.set(...cov.offset);
+    };
+
+    const textureLoader = new THREE.TextureLoader();
+    textureLoader.load(WALLPAPER_IMAGE, (tex) => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      imgSize = { w: tex.image?.width || 16, h: tex.image?.height || 9 };
+      renderUniforms.uImage.value = tex;
+      updateCoverUniform();
+    });
+
+    let prevX = null, prevY = null;
+    function injectPointer(clientX, clientY) {
+      const x = clientX / Math.max(window.innerWidth, 1);
+      const y = 1.0 - clientY / Math.max(window.innerHeight, 1);
+
+      const startX = prevX ?? x;
+      const startY = prevY ?? y;
+      const dx = x - startX;
+      const dy = y - startY;
+      const dist = Math.hypot(dx, dy);
+      const steps = Math.max(1, Math.min(10, Math.ceil(dist * 90)));
+
+      const dirX = dist > 1e-5 ? dx / dist : 0;
+      const dirY = dist > 1e-5 ? dy / dist : 0;
+      const strength = Math.min(Math.max(dist * 26.0, 0.25), 1.2) * CONFIG.intensity;
+
+      for (let s = 1; s <= steps; s++) {
+        const t = s / steps;
+        impulseUniforms.uPos.value.set(startX + dx * t, startY + dy * t);
+        impulseUniforms.uDir.value.set(dirX, dirY);
+        impulseUniforms.uStrength.value = (strength / steps) * 2.2;
+        impulseUniforms.uPrev.value = ping.texture;
+        renderer.setRenderTarget(pong);
+        renderer.render(impulseScene, cam);
+        [ping, pong] = [pong, ping];
+      }
+
+      prevX = x;
+      prevY = y;
+    }
+
+    window.addEventListener("pointerdown", (e) => injectPointer(e.clientX, e.clientY), { passive: true });
+    window.addEventListener("pointermove", (e) => injectPointer(e.clientX, e.clientY), { passive: true });
+    window.addEventListener("pointerup", () => { prevX = prevY = null; });
+    window.addEventListener("pointercancel", () => { prevX = prevY = null; });
+    window.addEventListener("pointerleave", () => { prevX = prevY = null; });
+    window.addEventListener("resize", () => {
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      updateCoverUniform();
+    });
+
+    (function loop() {
+      requestAnimationFrame(loop);
+      for (let i = 0; i < 2; i++) {
+        waveUniforms.uState.value = ping.texture;
+        renderer.setRenderTarget(pong);
+        renderer.render(waveScene, cam);
+        [ping, pong] = [pong, ping];
+      }
+      renderUniforms.uState.value = ping.texture;
+      renderer.setRenderTarget(null);
+      renderer.render(renderScene, cam);
+    })();
+  </script>
+</body>
+</html>
